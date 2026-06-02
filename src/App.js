@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Calendar from 'react-calendar';
 import 'react-calendar/dist/Calendar.css';
 import './App.css';
+import SessionPrintSheet from './SessionPrintSheet';
+import { formatTime12h, addMinutesToTime, countPrintableDrills } from './sessionUtils';
 import { db, auth, googleProvider, teamsCollection, storage, storageRef, shouldUseGoogleAuthRedirect, getAuthSignInErrorMessage, HOSTING_DOMAINS } from './firebase';
 import { collection, doc, setDoc, addDoc, getDocs, deleteDoc, query, where, updateDoc, arrayUnion, arrayRemove } from 'firebase/firestore';
 import { DndContext, closestCenter } from '@dnd-kit/core';
@@ -297,25 +299,6 @@ function SortableDrillPillWrapper(props) {
       readOnly={readOnly}
     />
   );
-}
-
-// Helper to format 24-hour time to 12-hour AM/PM
-function formatTime12h(timeStr) {
-  if (!timeStr) return '';
-  const [hour, minute] = timeStr.split(':').map(Number);
-  const ampm = hour >= 12 ? 'PM' : 'AM';
-  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
-  return `${hour12}:${minute.toString().padStart(2, '0')} ${ampm}`;
-}
-
-// Helper to add minutes to a time string (HH:mm) and return new time string
-function addMinutesToTime(timeStr, minutesToAdd) {
-  if (!timeStr) return '';
-  const [hour, minute] = timeStr.split(':').map(Number);
-  const date = new Date(0, 0, 0, hour, minute + minutesToAdd);
-  const h = date.getHours();
-  const m = date.getMinutes();
-  return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}`;
 }
 
 // Add a link icon component
@@ -1324,7 +1307,9 @@ function App() {
       {teamModals}
       {/* Only show session details panel when open, hide all other UI */}
       {session && showSessionDetails && !modalOpen ? (
+        <>
         <div
+          className="session-details-overlay no-print"
           style={{
             minHeight: '100vh',
             width: '100vw',
@@ -1339,7 +1324,7 @@ function App() {
           }}
         >
           <div
-            className="session-info"
+            className="session-info no-print"
             ref={sessionInfoRef}
             style={{
               background: '#fff',
@@ -1367,6 +1352,35 @@ function App() {
               ×
             </button>
             <h3>Session Details for {date.toDateString()}</h3>
+            {(() => {
+              const printableCount = countPrintableDrills(sessionViewFilter, fieldDrills, gkDrills);
+              return (
+                <div style={{ marginBottom: 16, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    disabled={printableCount === 0}
+                    style={{
+                      padding: '8px 24px',
+                      borderRadius: 8,
+                      border: '1.5px solid #1976d2',
+                      background: printableCount === 0 ? '#e0e0e0' : '#fff',
+                      color: printableCount === 0 ? '#888' : '#1976d2',
+                      fontWeight: 'bold',
+                      fontSize: '1.05em',
+                      cursor: printableCount === 0 ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    Print Schedule
+                  </button>
+                  {printableCount === 0 && (
+                    <span style={{ color: '#888', fontSize: '0.95em' }}>
+                      Add drills to print the workout order.
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
             <p><strong>Location:</strong> {session.location}</p>
             <p><strong>Start Time:</strong> {formatTime12h(session.start)}</p>
             <p><strong>End Time:</strong> {formatTime12h(session.end)}</p>
@@ -1501,6 +1515,18 @@ function App() {
             <div style={{ height: 120 }} />
           </div>
         </div>
+        <SessionPrintSheet
+          teamName={selectedTeam ? selectedTeam.name : ''}
+          date={date}
+          session={session}
+          fieldDrills={fieldDrills}
+          gkDrills={gkDrills}
+          sessionViewFilter={sessionViewFilter}
+          totalDrillTime={totalDrillTime}
+          totalGKDrillTime={totalGKDrillTime}
+          timeLeft={timeLeft}
+        />
+        </>
       ) : (
         <div className="app-shell">
           <header className="app-header">
