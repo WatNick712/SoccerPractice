@@ -5,12 +5,12 @@ import './App.css';
 import SessionPrintSheet from './SessionPrintSheet';
 import { formatTime12h, addMinutesToTime, countPrintableDrills } from './sessionUtils';
 import { db, auth, googleProvider, teamsCollection, storage, storageRef, shouldUseGoogleAuthRedirect, getAuthSignInErrorMessage, HOSTING_DOMAINS } from './firebase';
-import { collection, doc, setDoc, addDoc, getDocs, deleteDoc, query, where, updateDoc, arrayUnion, arrayRemove } from 'firebase/firestore';
+import { collection, doc, setDoc, addDoc, getDocs, deleteDoc, query, where, updateDoc, arrayUnion, arrayRemove, deleteField, writeBatch } from 'firebase/firestore';
 import { DndContext, closestCenter } from '@dnd-kit/core';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { signInWithPopup, signInWithRedirect, getRedirectResult, signOut, onAuthStateChanged } from 'firebase/auth';
-import { doc as firestoreDoc, setDoc as firestoreSetDoc, getDoc as firestoreGetDoc, collection as firestoreCollection } from 'firebase/firestore';
+import { doc as firestoreDoc, setDoc as firestoreSetDoc, getDoc as firestoreGetDoc } from 'firebase/firestore';
 import { uploadBytes, getDownloadURL } from 'firebase/storage';
 
 // Default categories for new teams
@@ -19,11 +19,59 @@ const CATEGORIES_DEFAULT = [
   'Possession', 'Position and Shape', 'Pressing', 'Scanning', 'Transition', 'Warmup', 'Water Break'
 ];
 
+function sanitizeDrillAssignment(item) {
+  if (!item || typeof item.id !== 'string' || item.id.trim().length === 0) return null;
+  const clean = {
+    id: item.id.trim().slice(0, 128),
+    note: typeof item.note === 'string' ? item.note.slice(0, 1000) : '',
+  };
+  if (typeof item.isGoalKeeper === 'boolean') {
+    clean.isGoalKeeper = item.isGoalKeeper;
+  }
+  const customDur = Number(item.customDuration);
+  if (item.customDuration != null && item.customDuration !== '' && Number.isFinite(customDur) && customDur > 0) {
+    clean.customDuration = Math.min(customDur, 600);
+  }
+  return clean;
+}
+
+function normalizeTimeForFirestore(val) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (trimmed === '') return '';
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) return trimmed;
+  const match = trimmed.match(/^(\d):(\d{2})$/);
+  if (match) return `0${match[1]}:${match[2]}`;
+  return '';
+}
+
+function sanitizeSessionForFirestore(rawSession, teamId, dateStr) {
+  const s = rawSession || {};
+  const rawMinutes = Number(s.totalMinutes);
+  const totalMinutes = Number.isFinite(rawMinutes)
+    ? Math.max(0, Math.min(1440, rawMinutes))
+    : 0;
+  const drillAssignments = Array.isArray(s.drillAssignments)
+    ? s.drillAssignments.map(sanitizeDrillAssignment).filter(Boolean).slice(0, 100)
+    : [];
+  return {
+    location: typeof s.location === 'string' ? s.location.slice(0, 300) : '',
+    start: normalizeTimeForFirestore(s.start),
+    end: normalizeTimeForFirestore(s.end),
+    totalMinutes,
+    drillAssignments,
+    teamId: typeof s.teamId === 'string' && s.teamId ? s.teamId : teamId,
+    date: typeof s.date === 'string' && s.date ? s.date.slice(0, 64) : dateStr,
+    objective: typeof s.objective === 'string' ? s.objective.slice(0, 2000) : '',
+  };
+}
+
 // Sortable pill component for drills
-function SortableDrillPill({ id, name, duration, description, listeners, attributes, setNodeRef, style, isDragging, onRemove, onDuplicate, timeRange, link, note, editingNoteDrillId, setEditingNoteDrillId, noteInput, setNoteInput, handleSaveDrillNote, categories, rank, idx, customDuration, editingDurationKey, setEditingDurationKey, durationInput, setDurationInput, handleSaveDrillDuration, images, setImageModalUrl, setImageModalOpen, readOnly }) {
-  const isEditing = editingNoteDrillId === idx;
+function SortableDrillPill({ id, name, duration, description, listeners, attributes, setNodeRef, style, isDragging, onRemove, onDuplicate, timeRange, link, note, editingNoteDrillId, setEditingNoteDrillId, noteInput, setNoteInput, handleSaveDrillNote, categories, rank, idx, assignmentIdx, customDuration, editingDurationKey, setEditingDurationKey, durationInput, setDurationInput, handleSaveDrillDuration, images, setImageModalUrl, setImageModalOpen, readOnly }) {
+  const editKey = assignmentIdx != null ? assignmentIdx : idx;
+  const isEditing = editingNoteDrillId === editKey;
   const drillDuration = customDuration != null ? customDuration : duration;
-  const isEditingDuration = editingDurationKey === idx;
+  const isEditingDuration = editingDurationKey === editKey;
   return (
     <div
       ref={setNodeRef}
@@ -99,12 +147,12 @@ function SortableDrillPill({ id, name, duration, description, listeners, attribu
             {note && (
               <span>
                 📝 {note}
-                {!readOnly && <button onClick={() => { setEditingNoteDrillId(idx); setNoteInput(note || ''); }} style={{ fontSize: '0.95em', marginLeft: 4 }}>✏️</button>}
+                {!readOnly && <button onClick={() => { setEditingNoteDrillId(editKey); setNoteInput(note || ''); }} style={{ fontSize: '0.95em', marginLeft: 4 }}>✏️</button>}
                 {!readOnly && <button onClick={() => handleSaveDrillNote('')} style={{ fontSize: '0.95em', marginLeft: 4 }}>🗑️</button>}
               </span>
             )}
             {!note && !readOnly && (
-              <button onClick={() => { setEditingNoteDrillId(idx); setNoteInput(note || ''); }} style={{ fontSize: '0.95em', marginLeft: 4 }}>✏️</button>
+              <button onClick={() => { setEditingNoteDrillId(editKey); setNoteInput(note || ''); }} style={{ fontSize: '0.95em', marginLeft: 4 }}>✏️</button>
             )}
           </span>
         )}
@@ -117,13 +165,13 @@ function SortableDrillPill({ id, name, duration, description, listeners, attribu
               onChange={e => setDurationInput(e.target.value)}
               style={{ width: 50, marginLeft: 8, marginRight: 4, borderRadius: 6, border: '1px solid #ccc', padding: '2px 6px', fontSize: '0.95em' }}
             />
-            <button onClick={() => handleSaveDrillDuration(idx, durationInput)} style={{ marginRight: 4, fontSize: '0.95em' }}>💾</button>
+            <button onClick={() => handleSaveDrillDuration(editKey, durationInput)} style={{ marginRight: 4, fontSize: '0.95em' }}>💾</button>
             <button onClick={() => { setEditingDurationKey(null); setDurationInput(''); }} style={{ fontSize: '0.95em' }}>✖</button>
           </span>
         ) : (
           <span style={{ marginLeft: 8 }}>
             <span>{drillDuration} min</span>
-            {!readOnly && <button onClick={() => { setEditingDurationKey(idx); setDurationInput((customDuration != null ? customDuration : duration).toString()); }} style={{ fontSize: '0.95em', marginLeft: 4 }}>⏰</button>}
+            {!readOnly && <button onClick={() => { setEditingDurationKey(editKey); setDurationInput((customDuration != null ? customDuration : duration).toString()); }} style={{ fontSize: '0.95em', marginLeft: 4 }}>⏰</button>}
           </span>
         )}
       </div>
@@ -170,9 +218,11 @@ function DraggableDrillPills(props) {
     // Render as static list, no drag-and-drop
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginBottom: 12 }}>
-        {assignedDrills.map((drill, idx) => (
+        {assignedDrills.map((drill, idx) => {
+          const assignmentIdx = assignedDrillIndices[idx] != null ? assignedDrillIndices[idx] : idx;
+          return (
           <SortableDrillPillWrapper
-            key={`${drill.id}-${idx}`}
+            key={`${drill.id}-${assignmentIdx}`}
             drill={drill}
             onRemove={() => {}}
             onDuplicate={() => {}}
@@ -182,10 +232,11 @@ function DraggableDrillPills(props) {
             setEditingNoteDrillId={setEditingNoteDrillId}
             noteInput={noteInput}
             setNoteInput={setNoteInput}
-            handleSaveDrillNote={(note) => handleSaveDrillNote(idx, note)}
+            handleSaveDrillNote={(note) => handleSaveDrillNote(assignmentIdx, note)}
             categories={drill.categories}
             rank={drill.rank}
             idx={idx}
+            assignmentIdx={assignmentIdx}
             dndId={`${drill.id}-${idx}`}
             customDuration={drill.customDuration}
             editingDurationKey={editingDurationKey}
@@ -198,7 +249,8 @@ function DraggableDrillPills(props) {
             setImageModalOpen={setImageModalOpen}
             readOnly={true}
           />
-        ))}
+          );
+        })}
       </div>
     );
   }
@@ -207,34 +259,37 @@ function DraggableDrillPills(props) {
       collisionDetection={closestCenter}
       onDragEnd={event => {
         const { active, over } = event;
-        if (active.id !== over.id) {
-          const oldIndex = assignedDrills.findIndex((_, idx) => `${assignedDrills[idx].id}-${idx}` === active.id);
-          const newIndex = assignedDrills.findIndex((_, idx) => `${assignedDrills[idx].id}-${idx}` === over.id);
-          const newAssignments = [...assignedDrills];
-          const [moved] = newAssignments.splice(oldIndex, 1);
-          newAssignments.splice(newIndex, 0, moved);
-          onReorder(newAssignments);
-        }
+        if (!over || active.id === over.id) return;
+        const oldIndex = assignedDrills.findIndex((_, idx) => `${assignedDrills[idx].id}-${idx}` === active.id);
+        const newIndex = assignedDrills.findIndex((_, idx) => `${assignedDrills[idx].id}-${idx}` === over.id);
+        if (oldIndex === -1 || newIndex === -1) return;
+        const newAssignments = [...assignedDrills];
+        const [moved] = newAssignments.splice(oldIndex, 1);
+        newAssignments.splice(newIndex, 0, moved);
+        onReorder(newAssignments);
       }}
     >
       <SortableContext items={assignedDrills.map((_, idx) => `${assignedDrills[idx].id}-${idx}`)} strategy={verticalListSortingStrategy}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginBottom: 12 }}>
-          {assignedDrills.map((drill, idx) => (
+          {assignedDrills.map((drill, idx) => {
+            const assignmentIdx = assignedDrillIndices[idx] != null ? assignedDrillIndices[idx] : idx;
+            return (
             <SortableDrillPillWrapper
-              key={`${drill.id}-${idx}`}
+              key={`${drill.id}-${assignmentIdx}`}
               drill={drill}
-              onRemove={() => onRemove(assignedDrillIndices[idx])}
-              onDuplicate={() => onDuplicate(assignedDrillIndices[idx])}
+              onRemove={() => onRemove(assignmentIdx)}
+              onDuplicate={() => onDuplicate(assignmentIdx)}
               timeRange={timeRanges[idx]}
               note={getDrillNote(drill.id, idx)}
               editingNoteDrillId={editingNoteDrillId}
               setEditingNoteDrillId={setEditingNoteDrillId}
               noteInput={noteInput}
               setNoteInput={setNoteInput}
-              handleSaveDrillNote={(note) => handleSaveDrillNote(idx, note)}
+              handleSaveDrillNote={(note) => handleSaveDrillNote(assignmentIdx, note)}
               categories={drill.categories}
               rank={drill.rank}
               idx={idx}
+              assignmentIdx={assignmentIdx}
               dndId={`${drill.id}-${idx}`}
               customDuration={drill.customDuration}
               editingDurationKey={editingDurationKey}
@@ -247,7 +302,8 @@ function DraggableDrillPills(props) {
               setImageModalOpen={setImageModalOpen}
               readOnly={readOnly}
             />
-          ))}
+            );
+          })}
         </div>
       </SortableContext>
     </DndContext>
@@ -255,7 +311,7 @@ function DraggableDrillPills(props) {
 }
 
 function SortableDrillPillWrapper(props) {
-  const { drill, timeRange, note, editingNoteDrillId, setEditingNoteDrillId, noteInput, setNoteInput, handleSaveDrillNote, idx, dndId, customDuration, editingDurationKey, setEditingDurationKey, durationInput, setDurationInput, handleSaveDrillDuration, images, setImageModalUrl, setImageModalOpen, readOnly } = props;
+  const { drill, timeRange, note, editingNoteDrillId, setEditingNoteDrillId, noteInput, setNoteInput, handleSaveDrillNote, idx, assignmentIdx, dndId, customDuration, editingDurationKey, setEditingDurationKey, durationInput, setDurationInput, handleSaveDrillDuration, images, setImageModalUrl, setImageModalOpen, readOnly } = props;
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: dndId });
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -287,6 +343,7 @@ function SortableDrillPillWrapper(props) {
       categories={drill.categories}
       rank={drill.rank}
       idx={idx}
+      assignmentIdx={assignmentIdx}
       customDuration={customDuration}
       editingDurationKey={editingDurationKey}
       setEditingDurationKey={setEditingDurationKey}
@@ -551,51 +608,61 @@ function App() {
 
   // Add a drill instance to the session, creating the session if it doesn't exist
   const handleAddDrillInstance = async (drillId, idx, isGoalKeeper = false) => {
-    setAddBtnAnimIdx(idx);
-    setTimeout(() => setAddBtnAnimIdx(null), 350);
-    let currentSession = session;
-    if (!currentSession) {
-      currentSession = {
-        location: form.location || '',
-        start: form.start || '',
-        end: form.end || '',
-        totalMinutes: form.start && form.end ? (() => {
-          const s = form.start.split(':');
-          const e = form.end.split(':');
-          return (parseInt(e[0], 10) * 60 + parseInt(e[1], 10)) - (parseInt(s[0], 10) * 60 + parseInt(s[1], 10));
-        })() : 0,
-        drillAssignments: [],
-        teamId: selectedTeam.id,
-        date: date.toDateString(),
-        objective: form.objective || '',
-      };
-    }
-    const newAssignments = [
-      ...(currentSession.drillAssignments ? currentSession.drillAssignments : []),
-      { id: drillId, note: '', isGoalKeeper },
-    ];
-    const updatedSession = { ...currentSession, drillAssignments: newAssignments };
-    let sessionDocId = currentSession.id;
-    if (!sessionDocId) {
-      // Find if a session already exists for this team/date
-      const q = query(collection(db, 'sessions'), where('teamId', '==', selectedTeam.id), where('date', '==', date.toDateString()));
-      const querySnapshot = await getDocs(q);
-      if (!querySnapshot.empty) {
-        sessionDocId = querySnapshot.docs[0].id;
+    try {
+      const dateKey = date.toDateString();
+      let currentSession = session;
+      if (!currentSession) {
+        currentSession = {
+          location: form.location || '',
+          start: form.start || '',
+          end: form.end || '',
+          totalMinutes: form.start && form.end ? (() => {
+            const s = form.start.split(':');
+            const e = form.end.split(':');
+            return (parseInt(e[0], 10) * 60 + parseInt(e[1], 10)) - (parseInt(s[0], 10) * 60 + parseInt(s[1], 10));
+          })() : 0,
+          drillAssignments: [],
+          teamId: selectedTeam.id,
+          date: dateKey,
+          objective: form.objective || '',
+        };
       }
-    }
-    if (sessionDocId) {
-      await setDoc(doc(collection(db, 'sessions'), sessionDocId), updatedSession);
-      setSessions((prev) => ({
-        ...prev,
-        [date.toDateString()]: { ...updatedSession, id: sessionDocId },
-      }));
-    } else {
-      const docRef = await addDoc(collection(db, 'sessions'), updatedSession);
-      setSessions((prev) => ({
-        ...prev,
-        [date.toDateString()]: { ...updatedSession, id: docRef.id },
-      }));
+      const newAssignments = [
+        ...(Array.isArray(currentSession.drillAssignments) ? currentSession.drillAssignments : []),
+        { id: drillId, note: '', isGoalKeeper: Boolean(isGoalKeeper) },
+      ];
+      const updatedSession = sanitizeSessionForFirestore(
+        { ...currentSession, drillAssignments: newAssignments },
+        selectedTeam.id,
+        dateKey
+      );
+      let sessionDocId = currentSession.id;
+      if (!sessionDocId) {
+        // Find if a session already exists for this team/date
+        const q = query(collection(db, 'sessions'), where('teamId', '==', selectedTeam.id), where('date', '==', dateKey));
+        const querySnapshot = await getDocs(q);
+        if (!querySnapshot.empty) {
+          sessionDocId = querySnapshot.docs[0].id;
+        }
+      }
+      if (sessionDocId) {
+        await setDoc(doc(collection(db, 'sessions'), sessionDocId), updatedSession);
+        setSessions((prev) => ({
+          ...prev,
+          [dateKey]: { ...updatedSession, id: sessionDocId },
+        }));
+      } else {
+        const docRef = await addDoc(collection(db, 'sessions'), updatedSession);
+        setSessions((prev) => ({
+          ...prev,
+          [dateKey]: { ...updatedSession, id: docRef.id },
+        }));
+      }
+      setAddBtnAnimIdx(idx);
+      setTimeout(() => setAddBtnAnimIdx(null), 500);
+    } catch (err) {
+      console.error('Failed to add drill to session:', err);
+      alert('Failed to add drill to session: ' + (err?.message || 'Unknown error'));
     }
   };
 
@@ -607,43 +674,58 @@ function App() {
     const startMinutes = parseInt(start[0], 10) * 60 + parseInt(start[1], 10);
     const endMinutes = parseInt(end[0], 10) * 60 + parseInt(end[1], 10);
     const totalMinutes = endMinutes - startMinutes;
-    const updatedSession = {
-      ...session,
-      location: form.location,
-      start: form.start,
-      end: form.end,
-      totalMinutes,
-      drillAssignments: (session && session.drillAssignments) ? session.drillAssignments : [],
-      teamId: selectedTeam.id,
-      date: date.toDateString(),
-      objective: form.objective || '',
-    };
-    let sessionDocId = session && session.id;
-    if (!sessionDocId) {
-      // Find if a session already exists for this team/date
-      const q = query(collection(db, 'sessions'), where('teamId', '==', selectedTeam.id), where('date', '==', date.toDateString()));
-      const querySnapshot = await getDocs(q);
-      if (!querySnapshot.empty) {
-        sessionDocId = querySnapshot.docs[0].id;
+    if (!Number.isFinite(totalMinutes) || totalMinutes <= 0) {
+      alert('End time must be after start time.');
+      return;
+    }
+    try {
+      const dateKey = date.toDateString();
+      const updatedSession = sanitizeSessionForFirestore(
+        {
+          ...session,
+          location: form.location,
+          start: form.start,
+          end: form.end,
+          totalMinutes,
+          drillAssignments: (session && Array.isArray(session.drillAssignments)) ? session.drillAssignments : [],
+          teamId: selectedTeam.id,
+          date: dateKey,
+          objective: form.objective || '',
+        },
+        selectedTeam.id,
+        dateKey
+      );
+      let sessionDocId = session && session.id;
+      if (!sessionDocId) {
+        // Find if a session already exists for this team/date
+        const q = query(collection(db, 'sessions'), where('teamId', '==', selectedTeam.id), where('date', '==', dateKey));
+        const querySnapshot = await getDocs(q);
+        if (!querySnapshot.empty) {
+          sessionDocId = querySnapshot.docs[0].id;
+        }
       }
+      if (sessionDocId) {
+        await setDoc(doc(collection(db, 'sessions'), sessionDocId), updatedSession);
+        setSessions((prev) => ({
+          ...prev,
+          [dateKey]: { ...updatedSession, id: sessionDocId },
+        }));
+      } else {
+        const docRef = await addDoc(collection(db, 'sessions'), updatedSession);
+        setSessions((prev) => ({
+          ...prev,
+          [dateKey]: { ...updatedSession, id: docRef.id },
+        }));
+      }
+      setModalOpen(false);
+    } catch (err) {
+      console.error('Failed to save session:', err);
+      alert('Failed to save session: ' + (err?.message || 'Unknown error'));
     }
-    if (sessionDocId) {
-      await setDoc(doc(collection(db, 'sessions'), sessionDocId), updatedSession);
-      setSessions((prev) => ({
-        ...prev,
-        [date.toDateString()]: { ...updatedSession, id: sessionDocId },
-      }));
-    } else {
-      const docRef = await addDoc(collection(db, 'sessions'), updatedSession);
-      setSessions((prev) => ({
-        ...prev,
-        [date.toDateString()]: { ...updatedSession, id: docRef.id },
-      }));
-    }
-    setModalOpen(false);
   };
 
   const handleDeleteDrill = async (id) => {
+    if (!window.confirm('Are you sure you want to delete this drill?')) return;
     await deleteDoc(doc(db, 'drills', id));
     setDrills(drills.filter((drill) => drill.id !== id));
   };
@@ -651,27 +733,25 @@ function App() {
   // FIX: Define session before using it
   const session = sessions[date.toDateString()];
 
-  // Use customDuration for assignedDrills
-  const assignedDrills = session && session.drillAssignments
-    ? session.drillAssignments.map((a) => {
-        const drill = drills.find((d) => d.id === a.id);
-        return drill ? { ...drill, ...a } : null;
-      }).filter(Boolean)
-    : [];
-  // Build fieldDrills and gkDrills with their indices in assignedDrills
+  // Build fieldDrills and gkDrills with their true indices in session.drillAssignments
   const fieldDrillIndices = [];
   const fieldDrills = [];
   const gkDrillIndices = [];
   const gkDrills = [];
-  assignedDrills.forEach((d, i) => {
-    if (!d.isGoalKeeper) {
-      fieldDrills.push(d);
-      fieldDrillIndices.push(i);
-    } else {
-      gkDrills.push(d);
-      gkDrillIndices.push(i);
-    }
-  });
+  if (session && Array.isArray(session.drillAssignments)) {
+    session.drillAssignments.forEach((a, i) => {
+      const drill = drills.find((d) => d.id === a.id);
+      if (!drill) return;
+      const merged = { ...drill, ...a };
+      if (!a.isGoalKeeper) {
+        fieldDrills.push(merged);
+        fieldDrillIndices.push(i);
+      } else {
+        gkDrills.push(merged);
+        gkDrillIndices.push(i);
+      }
+    });
+  }
   // Use customDuration for totalDrillTime
   const totalDrillTime = fieldDrills.reduce((sum, d) => sum + (d.customDuration != null ? d.customDuration : d.duration || 0), 0);
   const totalGKDrillTime = gkDrills.reduce((sum, d) => sum + (d.customDuration != null ? d.customDuration : d.duration || 0), 0);
@@ -685,32 +765,66 @@ function App() {
 
   const handleConfirmSaveTemplate = async () => {
     if (!templateName || !session) return;
-    const templateData = {
-      name: templateName,
-      session: session,
-      createdAt: new Date().toISOString(),
-      teamId: selectedTeam.id,
-    };
-    const docRef = await addDoc(collection(db, 'sessionTemplates'), templateData);
-    setTemplates([...templates, { id: docRef.id, ...templateData }]);
-    setTemplateModalOpen(false);
-    setTemplateName('');
+    try {
+      const cleanSession = sanitizeSessionForFirestore(session, selectedTeam.id, date.toDateString());
+      const templateData = {
+        name: templateName.trim().slice(0, 200),
+        session: cleanSession,
+        createdAt: new Date().toISOString(),
+        teamId: selectedTeam.id,
+      };
+      const docRef = await addDoc(collection(db, 'sessionTemplates'), templateData);
+      setTemplates([...templates, { id: docRef.id, ...templateData }]);
+      setTemplateModalOpen(false);
+      setTemplateName('');
+    } catch (err) {
+      console.error('Failed to save template:', err);
+      alert('Failed to save template: ' + (err?.message || 'Unknown error'));
+    }
   };
 
-  // Apply a template to the current date
+  // Apply a template to the current date (overwrite existing session instead of creating a duplicate)
   const handleApplyTemplate = async (template) => {
-    // Prepare session data for the selected team and date
-    const sessionData = {
-      ...template.session,
-      teamId: selectedTeam.id,
-      date: date.toDateString(),
-    };
-    // Add as a new document in Firestore
-    const docRef = await addDoc(collection(db, 'sessions'), sessionData);
-    setSessions((prev) => ({
-      ...prev,
-      [date.toDateString()]: { ...sessionData, id: docRef.id },
-    }));
+    try {
+      const dateKey = date.toDateString();
+      const sessionData = sanitizeSessionForFirestore(
+        { ...(template.session || {}), teamId: selectedTeam.id, date: dateKey },
+        selectedTeam.id,
+        dateKey
+      );
+      let existingSessionId = sessions[dateKey]?.id;
+      if (!existingSessionId) {
+        const q = query(
+          collection(db, 'sessions'),
+          where('teamId', '==', selectedTeam.id),
+          where('date', '==', dateKey)
+        );
+        const querySnapshot = await getDocs(q);
+        if (!querySnapshot.empty) {
+          existingSessionId = querySnapshot.docs[0].id;
+        }
+      }
+      if (existingSessionId) {
+        if (!window.confirm('A session already exists on this date. Replace it with this template?')) {
+          return;
+        }
+        await setDoc(doc(collection(db, 'sessions'), existingSessionId), sessionData);
+        setSessions((prev) => ({
+          ...prev,
+          [dateKey]: { ...sessionData, id: existingSessionId },
+        }));
+      } else {
+        const docRef = await addDoc(collection(db, 'sessions'), sessionData);
+        setSessions((prev) => ({
+          ...prev,
+          [dateKey]: { ...sessionData, id: docRef.id },
+        }));
+      }
+      setTemplateSectionOpen(false);
+    } catch (err) {
+      console.error('Failed to apply template:', err);
+      alert('Failed to apply template: ' + (err?.message || 'Unknown error'));
+    }
   };
 
   // Delete session logic
@@ -733,58 +847,111 @@ function App() {
 
   // Remove a drill instance by index
   const handleRemoveDrillInstance = async (idx) => {
-    const newAssignments = [...(session.drillAssignments || [])];
-    newAssignments.splice(idx, 1);
-    const updatedSession = { ...session, drillAssignments: newAssignments };
-    await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
-    setSessions((prev) => ({
-      ...prev,
-      [date.toDateString()]: { ...updatedSession, id: session.id },
-    }));
+    if (!session) return;
+    try {
+      const newAssignments = [...(session.drillAssignments || [])];
+      newAssignments.splice(idx, 1);
+      const updatedSession = sanitizeSessionForFirestore(
+        { ...session, drillAssignments: newAssignments },
+        selectedTeam.id,
+        date.toDateString()
+      );
+      await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
+      setSessions((prev) => ({
+        ...prev,
+        [date.toDateString()]: { ...updatedSession, id: session.id },
+      }));
+    } catch (err) {
+      console.error('Failed to remove drill from session:', err);
+      alert('Failed to remove drill from session: ' + (err?.message || 'Unknown error'));
+    }
   };
 
-  // Update note for a drill instance by index
+  // Update note for a drill instance by true assignment index
   const handleSaveDrillInstanceNote = async (idx, note) => {
-    const newAssignments = [...(session.drillAssignments || [])];
-    newAssignments[idx] = { ...newAssignments[idx], note };
-    const updatedSession = { ...session, drillAssignments: newAssignments };
-    await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
-    setSessions((prev) => ({
-      ...prev,
-      [date.toDateString()]: { ...updatedSession, id: session.id },
-    }));
+    if (!session || !Array.isArray(session.drillAssignments) || !session.drillAssignments[idx]) return;
+    try {
+      const newAssignments = [...session.drillAssignments];
+      newAssignments[idx] = { ...newAssignments[idx], note };
+      const updatedSession = sanitizeSessionForFirestore(
+        { ...session, drillAssignments: newAssignments },
+        selectedTeam.id,
+        date.toDateString()
+      );
+      await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
+      setSessions((prev) => ({
+        ...prev,
+        [date.toDateString()]: { ...updatedSession, id: session.id },
+      }));
+      setEditingNoteDrillId(null);
+      setNoteInput('');
+    } catch (err) {
+      console.error('Failed to save drill note:', err);
+      alert('Failed to save drill note: ' + (err?.message || 'Unknown error'));
+    }
   };
 
-  // Drag-and-drop reorder for drill instances
-  const handleReorderDrills = async (newAssignments) => {
-    // Only keep assignment fields (id, note, customDuration, etc.), not the full drill object
-    const cleanedAssignments = newAssignments.map(d => {
-      const { id, note, customDuration } = d;
-      const assignment = { id };
-      if (note !== undefined) assignment.note = note;
-      if (customDuration !== undefined) assignment.customDuration = customDuration;
-      return assignment;
-    });
-    const updatedSession = { ...session, drillAssignments: cleanedAssignments };
-    await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
-    setSessions((prev) => ({
-      ...prev,
-      [date.toDateString()]: { ...updatedSession, id: session.id },
-    }));
+  // Drag-and-drop reorder for one drill group (field or GK), preserving the other group and isGoalKeeper flag
+  const handleReorderDrills = async (newGroupAssignments, isGoalKeeperGroup = false) => {
+    if (!session) return;
+    try {
+      const cleanAssignment = (d) => {
+        const assignment = { id: d.id, isGoalKeeper: !!isGoalKeeperGroup };
+        if (d.note !== undefined) assignment.note = d.note;
+        if (d.customDuration !== undefined) assignment.customDuration = d.customDuration;
+        return assignment;
+      };
+      const otherAssignments = (session.drillAssignments || []).filter(
+        (a) => Boolean(a.isGoalKeeper) !== Boolean(isGoalKeeperGroup)
+      );
+      const reorderedGroup = newGroupAssignments.map(cleanAssignment);
+      const mergedAssignments = isGoalKeeperGroup
+        ? [...otherAssignments, ...reorderedGroup]
+        : [...reorderedGroup, ...otherAssignments];
+      const updatedSession = sanitizeSessionForFirestore(
+        { ...session, drillAssignments: mergedAssignments },
+        selectedTeam.id,
+        date.toDateString()
+      );
+      await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
+      setSessions((prev) => ({
+        ...prev,
+        [date.toDateString()]: { ...updatedSession, id: session.id },
+      }));
+      setEditingNoteDrillId(null);
+      setNoteInput('');
+      setEditingDurationKey(null);
+      setDurationInput('');
+    } catch (err) {
+      console.error('Failed to reorder drills:', err);
+      alert('Failed to reorder drills: ' + (err?.message || 'Unknown error'));
+    }
   };
 
-  // Save custom duration for a drill instance by index
+  // Save custom duration for a drill instance by true assignment index
   const handleSaveDrillDuration = async (idx, minutes) => {
-    const newAssignments = [...(session.drillAssignments || [])];
-    newAssignments[idx] = { ...newAssignments[idx], customDuration: parseInt(minutes, 10) };
-    const updatedSession = { ...session, drillAssignments: newAssignments };
-    await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
-    setSessions((prev) => ({
-      ...prev,
-      [date.toDateString()]: { ...updatedSession, id: session.id },
-    }));
-    setEditingDurationKey(null);
-    setDurationInput('');
+    const parsedMinutes = parseInt(minutes, 10);
+    if (!Number.isFinite(parsedMinutes) || parsedMinutes < 1) return;
+    if (!session || !Array.isArray(session.drillAssignments) || !session.drillAssignments[idx]) return;
+    try {
+      const newAssignments = [...session.drillAssignments];
+      newAssignments[idx] = { ...newAssignments[idx], customDuration: parsedMinutes };
+      const updatedSession = sanitizeSessionForFirestore(
+        { ...session, drillAssignments: newAssignments },
+        selectedTeam.id,
+        date.toDateString()
+      );
+      await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
+      setSessions((prev) => ({
+        ...prev,
+        [date.toDateString()]: { ...updatedSession, id: session.id },
+      }));
+      setEditingDurationKey(null);
+      setDurationInput('');
+    } catch (err) {
+      console.error('Failed to save drill duration:', err);
+      alert('Failed to save drill duration: ' + (err?.message || 'Unknown error'));
+    }
   };
 
   // Delete a template by id
@@ -801,14 +968,22 @@ function App() {
       const total = session.totalMinutes || 0;
       if (total <= 0) return null;
 
-      let planned = 0;
+      let fieldPlanned = 0;
+      let gkPlanned = 0;
       if (session.drillAssignments && Array.isArray(session.drillAssignments)) {
-        planned = session.drillAssignments.reduce((sum, d) => {
+        session.drillAssignments.forEach((d) => {
           const drill = drills.find(dr => dr.id === d.id);
-          const duration = d.customDuration != null ? d.customDuration : (drill ? drill.duration : 0);
-          return sum + (duration || 0);
-        }, 0);
+          if (!drill) return;
+          const duration = d.customDuration != null ? d.customDuration : (drill.duration || 0);
+          if (d.isGoalKeeper) {
+            gkPlanned += duration || 0;
+          } else {
+            fieldPlanned += duration || 0;
+          }
+        });
       }
+      // Field and GK drills run in parallel, so progress reflects the longer track.
+      const planned = Math.max(fieldPlanned, gkPlanned);
 
       return <SessionDayProgress planned={planned} total={total} />;
     }
@@ -871,49 +1046,93 @@ function App() {
   const handleCreateTeam = async () => {
     if (!teamNameInput || !user) return;
     setTeamLoading(true);
-    const inviteCode = Math.random().toString(36).substring(2, 8).toUpperCase();
-    const newTeam = {
-      name: teamNameInput,
-      createdBy: user.uid,
-      members: [user.uid],
-      roles: { [user.uid]: 'admin' }, // Add roles object
-      inviteCode,
-      createdAt: new Date().toISOString(),
-      categories: CATEGORIES_DEFAULT,
-    };
-    const docRef = await addDoc(teamsCollection, newTeam);
-    setTeams([...teams, { id: docRef.id, ...newTeam }]);
-    setSelectedTeam({ id: docRef.id, ...newTeam });
-    setTeamModalOpen(false);
-    setTeamNameInput('');
-    setTeamLoading(false);
+    try {
+      const inviteCode = Math.random().toString(36).substring(2, 8).toUpperCase();
+      const createdAt = new Date().toISOString();
+      const myProfile = {
+        displayName: user.displayName || '',
+        email: user.email || '',
+      };
+      const newTeam = {
+        name: teamNameInput.trim(),
+        createdBy: user.uid,
+        members: [user.uid],
+        roles: { [user.uid]: 'admin' },
+        memberProfiles: { [user.uid]: myProfile },
+        inviteCode,
+        createdAt,
+        categories: CATEGORIES_DEFAULT,
+      };
+      const teamRef = doc(teamsCollection);
+      const inviteRef = firestoreDoc(db, 'teamInvites', inviteCode);
+      const batch = writeBatch(db);
+      batch.set(teamRef, newTeam);
+      batch.set(inviteRef, {
+        teamId: teamRef.id,
+        createdBy: user.uid,
+        createdAt,
+      });
+      await batch.commit();
+      setTeams(prev => [...prev, { id: teamRef.id, ...newTeam }]);
+      setSelectedTeam({ id: teamRef.id, ...newTeam });
+      setTeamModalOpen(false);
+      setTeamNameInput('');
+    } catch (err) {
+      alert('Failed to create team: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setTeamLoading(false);
+    }
   };
 
   const handleJoinTeam = async () => {
     if (!inviteCodeInput || !user) return;
-    setTeamLoading(true);
-    const q = query(teamsCollection, where('inviteCode', '==', inviteCodeInput.toUpperCase()));
-    const snapshot = await getDocs(q);
-    if (snapshot.empty) {
-      alert('No team found with that invite code.');
-      setTeamLoading(false);
+    const code = inviteCodeInput.trim().toUpperCase();
+    if (!/^[A-Z0-9]+$/.test(code)) {
+      alert('Please enter a valid invite code.');
       return;
     }
-    const teamDoc = snapshot.docs[0];
-    const teamData = teamDoc.data();
-    let updatedRoles = { ...teamData.roles };
-    if (!teamData.members.includes(user.uid)) {
-      await updateDoc(doc(teamsCollection, teamDoc.id), {
+    setTeamLoading(true);
+    try {
+      const inviteSnap = await firestoreGetDoc(firestoreDoc(db, 'teamInvites', code));
+      if (!inviteSnap.exists()) {
+        alert('No team found with that invite code.');
+        return;
+      }
+      const { teamId } = inviteSnap.data();
+      const existingLocal = teams.find(t => t.id === teamId);
+      if (existingLocal) {
+        setSelectedTeam(existingLocal);
+        setJoinModalOpen(false);
+        setInviteCodeInput('');
+        return;
+      }
+      const myProfile = {
+        displayName: user.displayName || '',
+        email: user.email || '',
+      };
+      const teamRef = doc(teamsCollection, teamId);
+      await updateDoc(teamRef, {
         members: arrayUnion(user.uid),
-        roles: { ...teamData.roles, [user.uid]: 'member' }, // Add as member
+        [`roles.${user.uid}`]: 'member',
+        [`memberProfiles.${user.uid}`]: myProfile,
+        lastJoinCode: code,
       });
-      updatedRoles[user.uid] = 'member';
+      const teamSnap = await firestoreGetDoc(teamRef);
+      if (teamSnap.exists()) {
+        const joinedTeam = { id: teamSnap.id, ...teamSnap.data() };
+        setTeams(prev => prev.some(t => t.id === teamSnap.id)
+          ? prev.map(t => t.id === teamSnap.id ? joinedTeam : t)
+          : [...prev, joinedTeam]
+        );
+        setSelectedTeam(joinedTeam);
+      }
+      setJoinModalOpen(false);
+      setInviteCodeInput('');
+    } catch (err) {
+      alert('Failed to join team: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setTeamLoading(false);
     }
-    setTeams([...teams, { id: teamDoc.id, ...teamData, members: [...teamData.members, user.uid], roles: updatedRoles }]);
-    setSelectedTeam({ id: teamDoc.id, ...teamData, members: [...teamData.members, user.uid], roles: updatedRoles });
-    setJoinModalOpen(false);
-    setInviteCodeInput('');
-    setTeamLoading(false);
   };
 
   // Mobile Google redirect requires firebaseapp.com (OAuth + same-origin); auto-switch from web.app
@@ -977,18 +1196,81 @@ function App() {
   // State for team member user info
   const [teamMemberInfos, setTeamMemberInfos] = useState([]);
 
-  // Fetch user info for all team members when the modal opens
+  // Backfill own displayName/email onto team.memberProfiles and ensure teamInvites doc exists for legacy teams
   useEffect(() => {
-    const fetchTeamMemberInfos = async () => {
-      if (membersModalOpen && selectedTeam && selectedTeam.members && selectedTeam.members.length > 0) {
-        const usersCol = firestoreCollection(db, 'users');
-        const userDocs = await Promise.all(selectedTeam.members.map(uid => firestoreGetDoc(firestoreDoc(usersCol, uid))));
-        setTeamMemberInfos(userDocs.map(docSnap => docSnap.exists() ? { uid: docSnap.id, ...docSnap.data() } : { uid: docSnap.id }));
-      } else {
-        setTeamMemberInfos([]);
+    if (!user || !selectedTeam || !selectedTeam.id) return;
+    let cancelled = false;
+
+    const syncTeamProfileAndInvite = async () => {
+      const myDisplayName = user.displayName || '';
+      const myEmail = user.email || '';
+      const existingProfile = selectedTeam.memberProfiles?.[user.uid];
+      if (
+        !existingProfile ||
+        existingProfile.displayName !== myDisplayName ||
+        existingProfile.email !== myEmail
+      ) {
+        try {
+          const myProfile = { displayName: myDisplayName, email: myEmail };
+          await updateDoc(doc(teamsCollection, selectedTeam.id), {
+            [`memberProfiles.${user.uid}`]: myProfile,
+          });
+          if (!cancelled) {
+            const mergeProfile = (team) => ({
+              ...team,
+              memberProfiles: {
+                ...(team.memberProfiles || {}),
+                [user.uid]: myProfile,
+              },
+            });
+            setSelectedTeam(prev => prev && prev.id === selectedTeam.id ? mergeProfile(prev) : prev);
+            setTeams(prev => prev.map(team => team.id === selectedTeam.id ? mergeProfile(team) : team));
+          }
+        } catch (err) {
+          // Non-fatal; team member list will still show existing info or UID
+        }
+      }
+
+      const isAdminOrCreator =
+        selectedTeam.createdBy === user.uid ||
+        selectedTeam.roles?.[user.uid] === 'admin';
+      if (isAdminOrCreator && selectedTeam.inviteCode) {
+        try {
+          const inviteRef = firestoreDoc(db, 'teamInvites', selectedTeam.inviteCode);
+          const inviteSnap = await firestoreGetDoc(inviteRef);
+          if (!inviteSnap.exists()) {
+            await firestoreSetDoc(inviteRef, {
+              teamId: selectedTeam.id,
+              createdBy: user.uid,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } catch (err) {
+          // Non-fatal
+        }
       }
     };
-    fetchTeamMemberInfos();
+
+    syncTeamProfileAndInvite();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, selectedTeam]);
+
+  // Populate team member display info from denormalized team.memberProfiles (no cross-user reads of /users)
+  useEffect(() => {
+    if (membersModalOpen && selectedTeam && Array.isArray(selectedTeam.members) && selectedTeam.members.length > 0) {
+      const profiles = selectedTeam.memberProfiles || {};
+      setTeamMemberInfos(
+        selectedTeam.members.map(uid => ({
+          uid,
+          displayName: profiles[uid]?.displayName || '',
+          email: profiles[uid]?.email || '',
+        }))
+      );
+    } else {
+      setTeamMemberInfos([]);
+    }
   }, [membersModalOpen, selectedTeam]);
 
   const [teamCategories, setTeamCategories] = useState(CATEGORIES_DEFAULT);
@@ -1067,15 +1349,29 @@ function App() {
     try {
       await updateDoc(doc(teamsCollection, selectedTeam.id), {
         members: arrayRemove(memberUid),
+        [`roles.${memberUid}`]: deleteField(),
+        [`memberProfiles.${memberUid}`]: deleteField(),
       });
       // Update local state
+      const stripMemberKey = (obj) => {
+        const next = { ...(obj || {}) };
+        delete next[memberUid];
+        return next;
+      };
       setSelectedTeam(prev => ({
         ...prev,
-        members: prev.members.filter(uid => uid !== memberUid)
+        members: prev.members.filter(uid => uid !== memberUid),
+        roles: stripMemberKey(prev.roles),
+        memberProfiles: stripMemberKey(prev.memberProfiles),
       }));
       setTeams(prev => prev.map(team => 
         team.id === selectedTeam.id 
-          ? { ...team, members: team.members.filter(uid => uid !== memberUid) }
+          ? {
+              ...team,
+              members: team.members.filter(uid => uid !== memberUid),
+              roles: stripMemberKey(team.roles),
+              memberProfiles: stripMemberKey(team.memberProfiles),
+            }
           : team
       ));
     } catch (err) {
@@ -1085,15 +1381,24 @@ function App() {
 
   const handleDuplicateDrillInstance = async (idx) => {
     if (!session || !session.drillAssignments) return;
-    const newAssignments = [...session.drillAssignments];
-    const toDuplicate = { ...newAssignments[idx] };
-    newAssignments.splice(idx + 1, 0, toDuplicate);
-    const updatedSession = { ...session, drillAssignments: newAssignments };
-    await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
-    setSessions((prev) => ({
-      ...prev,
-      [date.toDateString()]: { ...updatedSession, id: session.id },
-    }));
+    try {
+      const newAssignments = [...session.drillAssignments];
+      const toDuplicate = { ...newAssignments[idx] };
+      newAssignments.splice(idx + 1, 0, toDuplicate);
+      const updatedSession = sanitizeSessionForFirestore(
+        { ...session, drillAssignments: newAssignments },
+        selectedTeam.id,
+        date.toDateString()
+      );
+      await setDoc(doc(collection(db, 'sessions'), session.id), updatedSession);
+      setSessions((prev) => ({
+        ...prev,
+        [date.toDateString()]: { ...updatedSession, id: session.id },
+      }));
+    } catch (err) {
+      console.error('Failed to duplicate drill:', err);
+      alert('Failed to duplicate drill: ' + (err?.message || 'Unknown error'));
+    }
   };
 
   // Track the current user's role for the selected team
@@ -1143,7 +1448,7 @@ function App() {
           alignItems: 'center',
         }}>
           <div style={{ marginBottom: 24 }}>
-            <img src="/soccer-ball.png" alt="Soccer Ball" style={{ width: 64, height: 64, filter: 'drop-shadow(0 2px 8px rgba(25,118,210,0.10))' }} />
+            <img src="/soccer-ball.png" alt="Soccer Ball" style={{ width: 64, height: 64, borderRadius: 14, objectFit: 'cover', filter: 'drop-shadow(0 2px 8px rgba(25,118,210,0.10))' }} />
           </div>
           <h2 style={{ fontSize: '2.1em', fontWeight: 800, color: '#1976d2', margin: 0, marginBottom: 8, letterSpacing: '0.5px' }}>Soccer Planner</h2>
           <div style={{ fontSize: '1.1em', color: '#444', marginBottom: 32, textAlign: 'center', fontWeight: 500 }}>
@@ -1440,7 +1745,7 @@ function App() {
                   <DraggableDrillPills
                     assignedDrills={fieldDrills}
                     assignedDrillIndices={fieldDrillIndices}
-                    onReorder={handleReorderDrills}
+                    onReorder={(newList) => handleReorderDrills(newList, false)}
                     onRemove={handleRemoveDrillInstance}
                     onDuplicate={handleDuplicateDrillInstance}
                     sessionStartTime={session.start}
@@ -1449,7 +1754,7 @@ function App() {
                     setEditingNoteDrillId={setEditingNoteDrillId}
                     noteInput={noteInput}
                     setNoteInput={setNoteInput}
-                    handleSaveDrillNote={(idx, note) => handleSaveDrillInstanceNote(idx, note)}
+                    handleSaveDrillNote={(assignmentIdx, note) => handleSaveDrillInstanceNote(assignmentIdx, note)}
                     editingDurationKey={editingDurationKey}
                     setEditingDurationKey={setEditingDurationKey}
                     durationInput={durationInput}
@@ -1468,7 +1773,7 @@ function App() {
                   <DraggableDrillPills
                     assignedDrills={gkDrills}
                     assignedDrillIndices={gkDrillIndices}
-                    onReorder={handleReorderDrills}
+                    onReorder={(newList) => handleReorderDrills(newList, true)}
                     onRemove={handleRemoveDrillInstance}
                     onDuplicate={handleDuplicateDrillInstance}
                     sessionStartTime={session.start}
@@ -1477,7 +1782,7 @@ function App() {
                     setEditingNoteDrillId={setEditingNoteDrillId}
                     noteInput={noteInput}
                     setNoteInput={setNoteInput}
-                    handleSaveDrillNote={(idx, note) => handleSaveDrillInstanceNote(idx, note)}
+                    handleSaveDrillNote={(assignmentIdx, note) => handleSaveDrillInstanceNote(assignmentIdx, note)}
                     editingDurationKey={editingDurationKey}
                     setEditingDurationKey={setEditingDurationKey}
                     durationInput={durationInput}
@@ -1892,7 +2197,7 @@ function App() {
                           onMouseOver={e => { e.target.style.background = '#1251a3'; }}
                           onMouseOut={e => { e.target.style.background = '#1976d2'; }}
                         >
-                          Add
+                          {addBtnAnimIdx === idx ? 'Added!' : 'Add'}
                         </button>
                         <div style={{ flex: 1 }}>
                           <strong>{drill.name}</strong> ({drill.duration} min)
@@ -1916,7 +2221,8 @@ function App() {
               {/* Session time summary */}
               <div style={{ background: '#f7f7f7', borderRadius: 8, padding: 12, marginBottom: 12, fontSize: '1rem' }}>
                 <div><strong>Total Session Time:</strong> {session ? session.totalMinutes : 0} min</div>
-                <div><strong>Planned Drill Time:</strong> {totalDrillTime} min</div>
+                <div><strong>Field Drills:</strong> {fieldDrills.length} ({totalDrillTime} min)</div>
+                <div><strong>GK Drills:</strong> {gkDrills.length} ({totalGKDrillTime} min)</div>
                 <div><strong>Time Remaining:</strong> {timeLeft} min</div>
               </div>
               <button type="submit">Save Session</button>
@@ -2009,7 +2315,7 @@ function App() {
             >
               ×
             </button>
-            <h2>{drillForm.name ? 'Edit Drill/Exercise' : 'Add Drill/Exercise'}</h2>
+            <h2>{drillForm.id ? 'Edit Drill/Exercise' : 'Add Drill/Exercise'}</h2>
             <form onSubmit={async (e) => {
               e.preventDefault();
               if (!drillForm.name || !drillForm.duration) return;
@@ -2023,7 +2329,7 @@ function App() {
                 teamId: selectedTeam.id,
                 images: drillForm.images,
               };
-              if (drillForm.name && drillForm.id) {
+              if (drillForm.id) {
                 await setDoc(doc(db, 'drills', drillForm.id), newDrill);
                 setDrills(drills.map(d => d.id === drillForm.id ? { ...d, ...newDrill, id: drillForm.id } : d));
               } else {
@@ -2193,7 +2499,7 @@ function App() {
                 )}
               </div>
               <br />
-              <button type="submit">{drillForm.name ? 'Save Changes' : 'Add Drill'}</button>
+              <button type="submit">{drillForm.id ? 'Save Changes' : 'Add Drill'}</button>
               <button type="button" onClick={() => { setDrillModalOpen(false); setDrillForm({ name: '', description: '', duration: '', link: '', categories: [], rank: 3, images: [] }); }} style={{ marginLeft: 8 }}>
                 Cancel
               </button>
@@ -2222,14 +2528,14 @@ function App() {
                 collisionDetection={closestCenter}
                 onDragEnd={event => {
                   const { active, over } = event;
-                  if (active.id !== over.id) {
-                    const oldIndex = categoryOrder.findIndex(c => c === active.id);
-                    const newIndex = categoryOrder.findIndex(c => c === over.id);
-                    const newOrder = [...categoryOrder];
-                    const [moved] = newOrder.splice(oldIndex, 1);
-                    newOrder.splice(newIndex, 0, moved);
-                    setCategoryOrder(newOrder);
-                  }
+                  if (!over || active.id === over.id) return;
+                  const oldIndex = categoryOrder.findIndex(c => c === active.id);
+                  const newIndex = categoryOrder.findIndex(c => c === over.id);
+                  if (oldIndex === -1 || newIndex === -1) return;
+                  const newOrder = [...categoryOrder];
+                  const [moved] = newOrder.splice(oldIndex, 1);
+                  newOrder.splice(newIndex, 0, moved);
+                  setCategoryOrder(newOrder);
                 }}
               >
                 <SortableContext items={categoryOrder} strategy={verticalListSortingStrategy}>
@@ -2254,14 +2560,6 @@ function App() {
                 <button onClick={() => setCategoryToDelete(null)} style={{ background: '#eee', color: '#222', border: 'none', borderRadius: 6, padding: '6px 18px', fontWeight: 'bold' }}>Cancel</button>
               </div>
             )}
-          </div>
-        </div>
-      )}
-      {imageModalOpen && (
-        <div className="modal-backdrop" style={{ zIndex: 15000 }}>
-          <div className="modal" style={{ zIndex: 15001, maxWidth: 700, minWidth: 320, marginTop: 90, boxShadow: '0 8px 32px rgba(25, 118, 210, 0.18)', background: '#fff', borderRadius: 18, position: 'relative', padding: 24, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-            <button onClick={() => setImageModalOpen(false)} style={{ position: 'absolute', top: 18, right: 18, fontSize: '1.5rem', background: 'none', border: 'none', color: '#1976d2', cursor: 'pointer', fontWeight: 'bold' }} aria-label="Close image modal">×</button>
-            <img src={imageModalUrl} alt="Drill Full" style={{ maxWidth: '90vw', maxHeight: '70vh', borderRadius: 12, boxShadow: '0 2px 12px rgba(25,118,210,0.10)' }} />
           </div>
         </div>
       )}

@@ -1,4 +1,10 @@
 {
+  "firestore": {
+    "rules": "firestore.rules"
+  },
+  "storage": {
+    "rules": "firebasestorage.rules"
+  },
   "hosting": {
     "public": "build",
     "ignore": [

@@ -1,0 +1,444 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures:
+    //
+    // Collection: users
+    // Document ID: {userId} (Firebase Auth UID)
+    // Fields:
+    //   - displayName: string (required, 0..200 chars) - User display name
+    //   - email: string (required, 0..320 chars, valid email or empty) - User email (PII)
+    //
+    // Collection: teams
+    // Document ID: {teamId} (auto-generated)
+    // Fields:
+    //   - name: string (required, 1..100 chars) - Team name
+    //   - createdBy: string (required, immutable, 1..128 chars) - Creator Auth UID
+    //   - members: list<string> (required, 1..100 items, each UID 1..128 chars) - Member UIDs
+    //   - roles: map<string, 'admin' | 'member'> (required, 1..100 entries) - Member role map
+    //   - inviteCode: string (required, immutable, 1..32 chars, uppercase alphanumeric) - Join code
+    //   - createdAt: string (required, immutable, ISO 8601, 19..40 chars) - Creation timestamp string
+    //   - categories: list<string> (required, 0..100 items) - Drill category labels
+    //   - lastJoinCode: string (optional, 1..32 chars, uppercase alphanumeric) - Invite code supplied during self-join
+    //   - memberProfiles: map<string, { displayName: string, email: string }> (optional, 0..100 entries) - Denormalized teammate profiles (readable only by team members)
+    //
+    // Collection: teamInvites
+    // Document ID: {inviteCode} (1..32 chars, uppercase alphanumeric)
+    // Fields:
+    //   - teamId: string (required, immutable, 1..128 chars) - Target team ID
+    //   - createdBy: string (required, immutable, 1..128 chars) - Creator Auth UID
+    //   - createdAt: string (required, immutable, ISO 8601, 19..40 chars) - Creation timestamp string
+    //
+    // Collection: drills
+    // Document ID: {drillId} (auto-generated)
+    // Fields:
+    //   - name: string (required, 1..200 chars) - Drill name
+    //   - description: string (required, 0..5000 chars) - Drill description
+    //   - duration: int | float (required, > 0 and <= 600) - Minutes
+    //   - link: string (required, 0..2048 chars, http/https URL or empty) - External video/reference link
+    //   - categories: list<string> (required, 0..50 items) - Assigned category labels
+    //   - rank: int | float (required, 1..5) - Drill rating
+    //   - teamId: string (required, immutable, 1..128 chars) - Owning team ID
+    //   - images: list<string> (required, 0..20 items, http/https URLs) - Image URLs
+    //
+    // Collection: sessions
+    // Document ID: {sessionId} (auto-generated)
+    // Fields:
+    //   - id: string (optional, 1..128 chars) - Present when App.js spreads session state into setDoc()
+    //   - location: string (required, 0..300 chars) - Practice location
+    //   - start: string (required, 0..8 chars, empty or HH:MM[:SS]) - Start time
+    //   - end: string (required, 0..8 chars, empty or HH:MM[:SS]) - End time
+    //   - totalMinutes: int | float (required, >= 0 and <= 1440) - Session duration in minutes
+    //   - drillAssignments: list<map> (required, 0..100 items) - Ordered drill assignment objects
+    //       - id: string (required, 1..128 chars)
+    //       - note: string (optional, 0..1000 chars)
+    //       - isGoalKeeper: bool (optional)
+    //       - customDuration: int | float (optional, > 0 and <= 600)
+    //   - teamId: string (required, immutable, 1..128 chars) - Owning team ID
+    //   - date: string (required, 1..64 chars) - Date string (Date.prototype.toDateString())
+    //   - objective: string (required, 0..2000 chars) - Session objective
+    //
+    // Collection: sessionTemplates
+    // Document ID: {templateId} (auto-generated)
+    // Fields:
+    //   - name: string (required, 1..200 chars) - Template name
+    //   - session: map (required, valid session matching teamId) - Saved session snapshot
+    //   - createdAt: string (required, immutable, ISO 8601, 19..40 chars) - Creation timestamp string
+    //   - teamId: string (required, immutable, 1..128 chars) - Owning team ID
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isNumber(val) {
+      return val is int || val is float;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 320 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    // Format check only (YYYY-MM-DDTHH:MM:SS...); Firestore timestamp type is preferred for new schemas.
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    function isValidTimeString(timeStr) {
+      return timeStr is string &&
+        timeStr.size() <= 8 &&
+        timeStr.matches("^(\\d{2}:\\d{2}(:\\d{2})?)?$");
+    }
+
+    function isValidList(listData, maxSize) {
+      return listData is list && listData.size() <= maxSize;
+    }
+
+    function isValidIdString(val) {
+      return val is string && val.size() >= 1 && val.size() <= 128;
+    }
+
+    function isValidInviteCode(code) {
+      return code is string &&
+        code.size() >= 1 &&
+        code.size() <= 32 &&
+        code.matches("^[A-Z0-9]+$");
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function teamPath(teamId) {
+      return /databases/$(database)/documents/teams/$(teamId);
+    }
+
+    function isTeamMember(teamId) {
+      return isAuthenticated() &&
+        isValidIdString(teamId) &&
+        exists(teamPath(teamId)) &&
+        request.auth.uid in get(teamPath(teamId)).data.members;
+    }
+
+    function isTeamAdminData(teamData) {
+      return isAuthenticated() &&
+        teamData.members is list &&
+        request.auth.uid in teamData.members &&
+        (
+          request.auth.uid == teamData.createdBy ||
+          (teamData.roles is map && teamData.roles.get(request.auth.uid, '') == 'admin')
+        );
+    }
+
+    function isTeamAdmin(teamId) {
+      return isAuthenticated() &&
+        isValidIdString(teamId) &&
+        exists(teamPath(teamId)) &&
+        isTeamAdminData(get(teamPath(teamId)).data);
+    }
+
+    // Uses getAfter so both atomic team+invite batch creation and admin backfill work.
+    function isTeamInviteCreatorForTeam(teamId, inviteCode) {
+      let teamData = getAfter(teamPath(teamId)).data;
+      return teamData.inviteCode == inviteCode && isTeamAdminData(teamData);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['displayName', 'email']) &&
+        data.keys().hasOnly(['displayName', 'email']) &&
+        data.displayName is string && data.displayName.size() <= 200 &&
+        data.email is string && data.email.size() <= 320 &&
+        (data.email == '' || isValidEmail(data.email));
+    }
+
+    function isValidMemberProfile(profile) {
+      return profile is map &&
+        profile.keys().hasAll(['displayName', 'email']) &&
+        profile.keys().hasOnly(['displayName', 'email']) &&
+        profile.displayName is string && profile.displayName.size() <= 200 &&
+        profile.email is string && profile.email.size() <= 320 &&
+        (profile.email == '' || isValidEmail(profile.email));
+    }
+
+    function isValidTeamInvite(data) {
+      return data.keys().hasAll(['teamId', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['teamId', 'createdBy', 'createdAt']) &&
+        isValidIdString(data.teamId) &&
+        isValidIdString(data.createdBy) &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidTeam(data) {
+      return data.keys().hasAll(['name', 'createdBy', 'members', 'roles', 'inviteCode', 'createdAt', 'categories']) &&
+        data.keys().hasOnly(['name', 'createdBy', 'members', 'roles', 'inviteCode', 'createdAt', 'categories', 'lastJoinCode', 'memberProfiles']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isValidIdString(data.createdBy) &&
+        isValidList(data.members, 100) &&
+        data.members.size() >= 1 &&
+        isValidIdString(data.members[0]) &&
+        data.roles is map &&
+        data.roles.size() >= 1 &&
+        data.roles.size() <= 100 &&
+        data.roles.values().hasOnly(['admin', 'member']) &&
+        isValidInviteCode(data.inviteCode) &&
+        isValidDateString(data.createdAt) &&
+        isValidList(data.categories, 100) &&
+        (data.categories.size() == 0 || (data.categories[0] is string && data.categories[0].size() >= 1 && data.categories[0].size() <= 100)) &&
+        (!('lastJoinCode' in data) || isValidInviteCode(data.lastJoinCode)) &&
+        (!('memberProfiles' in data) || (data.memberProfiles is map && data.memberProfiles.size() <= 100));
+    }
+
+    // Safely allows adding/updating ONLY the caller's own entry in memberProfiles
+    // (handles legacy teams where memberProfiles does not exist yet).
+    function isValidOwnMemberProfileChange() {
+      let oldProfiles = resource.data.get('memberProfiles', {});
+      let newProfiles = request.resource.data.get('memberProfiles', {});
+      let profileDiff = newProfiles.diff(oldProfiles);
+      return oldProfiles is map &&
+        newProfiles is map &&
+        request.auth.uid in newProfiles &&
+        isValidMemberProfile(newProfiles[request.auth.uid]) &&
+        profileDiff.affectedKeys().hasOnly([request.auth.uid]) &&
+        profileDiff.removedKeys().size() == 0;
+    }
+
+    // Allows admins to remove any memberProfiles entries (e.g. via deleteField() when removing a member)
+    // and optionally add/update only their own entry with validated schema.
+    function isValidAdminMemberProfilesUpdate() {
+      let oldProfiles = resource.data.get('memberProfiles', {});
+      let newProfiles = request.resource.data.get('memberProfiles', {});
+      let profileDiff = newProfiles.diff(oldProfiles);
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['memberProfiles']) ||
+        (
+          oldProfiles is map &&
+          newProfiles is map &&
+          profileDiff.addedKeys().hasOnly([request.auth.uid]) &&
+          profileDiff.changedKeys().hasOnly([request.auth.uid]) &&
+          (
+            (!profileDiff.addedKeys().hasAny([request.auth.uid]) && !profileDiff.changedKeys().hasAny([request.auth.uid])) ||
+            (request.auth.uid in newProfiles && isValidMemberProfile(newProfiles[request.auth.uid]))
+          )
+        );
+    }
+
+    function isValidTeamAdminUpdate() {
+      return isTeamAdminData(resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'categories', 'roles', 'members', 'memberProfiles']) &&
+        areImmutableFieldsUnchanged(['createdBy', 'inviteCode', 'createdAt', 'lastJoinCode']) &&
+        // Creator can never be removed or demoted from admin
+        resource.data.createdBy in request.resource.data.members &&
+        request.resource.data.roles.get(resource.data.createdBy, '') == 'admin' &&
+        isValidAdminMemberProfilesUpdate();
+    }
+
+    // Allows a current team member to backfill/update ONLY their own memberProfiles entry.
+    function isValidSelfProfileUpdate() {
+      return isAuthenticated() &&
+        resource.data.members is list &&
+        request.auth.uid in resource.data.members &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberProfiles']) &&
+        isValidOwnMemberProfileChange();
+    }
+
+    // Allows a non-member to add ONLY themselves to members, 'member' in roles,
+    // and optionally their own memberProfiles entry, when presenting lastJoinCode == inviteCode.
+    // NOTE (Spark-plan caveat): Because Firestore merges omitted fields into request.resource.data,
+    // once lastJoinCode has been set by the first joiner, subsequent joiners could satisfy
+    // lastJoinCode == resource.data.inviteCode without re-supplying it if they know teamId.
+    // For full cryptographic/single-use verification, clear lastJoinCode or migrate to a Cloud Function.
+    function isValidSelfJoin() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let roleDiff = request.resource.data.roles.diff(resource.data.roles);
+      return isAuthenticated() &&
+        resource.data.members is list &&
+        resource.data.roles is map &&
+        !(request.auth.uid in resource.data.members) &&
+        affected.hasOnly(['members', 'roles', 'memberProfiles', 'lastJoinCode']) &&
+        'lastJoinCode' in request.resource.data &&
+        request.resource.data.lastJoinCode == resource.data.inviteCode &&
+        request.resource.data.members.size() == resource.data.members.size() + 1 &&
+        request.resource.data.members.hasAll(resource.data.members) &&
+        request.auth.uid in request.resource.data.members &&
+        !(request.auth.uid in resource.data.roles) &&
+        roleDiff.affectedKeys().hasOnly([request.auth.uid]) &&
+        roleDiff.addedKeys().hasOnly([request.auth.uid]) &&
+        request.resource.data.roles[request.auth.uid] == 'member' &&
+        (!affected.hasAny(['memberProfiles']) || isValidOwnMemberProfileChange());
+    }
+
+    function isValidDrill(data) {
+      return data.keys().hasAll(['name', 'description', 'duration', 'link', 'categories', 'rank', 'teamId', 'images']) &&
+        data.keys().hasOnly(['name', 'description', 'duration', 'link', 'categories', 'rank', 'teamId', 'images']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.description is string && data.description.size() <= 5000 &&
+        isNumber(data.duration) && data.duration > 0 && data.duration <= 600 &&
+        data.link is string && data.link.size() <= 2048 &&
+        (data.link == '' || isValidUrl(data.link)) &&
+        isValidList(data.categories, 50) &&
+        (data.categories.size() == 0 || (data.categories[0] is string && data.categories[0].size() >= 1 && data.categories[0].size() <= 100)) &&
+        isNumber(data.rank) && data.rank >= 1 && data.rank <= 5 &&
+        isValidIdString(data.teamId) &&
+        isValidList(data.images, 20) &&
+        (data.images.size() == 0 || isValidUrl(data.images[0]));
+    }
+
+    function isValidDrillAssignment(item) {
+      return item is map &&
+        item.keys().hasAll(['id']) &&
+        item.keys().hasOnly(['id', 'note', 'isGoalKeeper', 'customDuration']) &&
+        isValidIdString(item.id) &&
+        (!('note' in item) || (item.note is string && item.note.size() <= 1000)) &&
+        (!('isGoalKeeper' in item) || item.isGoalKeeper is bool) &&
+        (!('customDuration' in item) || (isNumber(item.customDuration) && item.customDuration > 0 && item.customDuration <= 600));
+    }
+
+    function isValidSession(data) {
+      return data.keys().hasAll(['location', 'start', 'end', 'totalMinutes', 'drillAssignments', 'teamId', 'date', 'objective']) &&
+        data.keys().hasOnly(['id', 'location', 'start', 'end', 'totalMinutes', 'drillAssignments', 'teamId', 'date', 'objective']) &&
+        (!('id' in data) || isValidIdString(data.id)) &&
+        data.location is string && data.location.size() <= 300 &&
+        isValidTimeString(data.start) &&
+        isValidTimeString(data.end) &&
+        isNumber(data.totalMinutes) && data.totalMinutes >= 0 && data.totalMinutes <= 1440 &&
+        isValidList(data.drillAssignments, 100) &&
+        (data.drillAssignments.size() == 0 || isValidDrillAssignment(data.drillAssignments[0])) &&
+        isValidIdString(data.teamId) &&
+        data.date is string && data.date.size() >= 1 && data.date.size() <= 64 &&
+        data.objective is string && data.objective.size() <= 2000;
+    }
+
+    function isValidSessionTemplate(data) {
+      return data.keys().hasAll(['name', 'session', 'createdAt', 'teamId']) &&
+        data.keys().hasOnly(['name', 'session', 'createdAt', 'teamId']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+        data.session is map &&
+        isValidSession(data.session) &&
+        data.session.teamId == data.teamId &&
+        isValidDateString(data.createdAt) &&
+        isValidIdString(data.teamId);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users: strict owner-only access because document contains email (PII).
+    // Note: Teammate profile lookups in App.js should be migrated to denormalized
+    // member info on teams/{teamId}, a separate public profile collection, or a Cloud Function.
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) && isValidUser(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    // Teams: readable only by current members (no open listing / inviteCode scraping).
+    match /teams/{teamId} {
+      allow read: if isAuthenticated() && request.auth.uid in resource.data.members;
+
+      allow create: if isAuthenticated() &&
+        isValidTeam(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.members == [request.auth.uid] &&
+        request.resource.data.roles.keys().hasAll([request.auth.uid]) &&
+        request.resource.data.roles.keys().hasOnly([request.auth.uid]) &&
+        request.resource.data.roles[request.auth.uid] == 'admin' &&
+        (!('memberProfiles' in request.resource.data) ||
+          (request.resource.data.memberProfiles.keys().hasOnly([request.auth.uid]) &&
+           (request.resource.data.memberProfiles.size() == 0 ||
+            isValidMemberProfile(request.resource.data.memberProfiles[request.auth.uid]))));
+
+      allow update: if isAuthenticated() &&
+        isValidTeam(request.resource.data) &&
+        (isValidTeamAdminUpdate() || isValidSelfProfileUpdate() || isValidSelfJoin());
+
+      allow delete: if isAuthenticated() && resource.data.createdBy == request.auth.uid;
+    }
+
+    // Team Invites: single-document lookup only (never listable) so invite codes cannot be enumerated.
+    match /teamInvites/{inviteCode} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      allow create: if isAuthenticated() &&
+        isValidInviteCode(inviteCode) &&
+        isValidTeamInvite(request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        existsAfter(teamPath(request.resource.data.teamId)) &&
+        isTeamInviteCreatorForTeam(request.resource.data.teamId, inviteCode);
+
+      allow update: if false;
+
+      allow delete: if isAuthenticated() &&
+        (resource.data.createdBy == request.auth.uid || isTeamAdmin(resource.data.teamId));
+    }
+
+    // Drills: members can read and create; only team admins can update or delete.
+    match /drills/{drillId} {
+      allow read: if isTeamMember(resource.data.teamId);
+      allow create: if isTeamMember(request.resource.data.teamId) &&
+        isValidDrill(request.resource.data);
+      allow update: if isTeamAdmin(resource.data.teamId) &&
+        isValidDrill(request.resource.data) &&
+        areImmutableFieldsUnchanged(['teamId']);
+      allow delete: if isTeamAdmin(resource.data.teamId);
+    }
+
+    // Sessions: members can read; only team admins can create, update, or delete.
+    match /sessions/{sessionId} {
+      allow read: if isTeamMember(resource.data.teamId);
+      allow create: if isTeamAdmin(request.resource.data.teamId) &&
+        isValidSession(request.resource.data);
+      allow update: if isTeamAdmin(resource.data.teamId) &&
+        isValidSession(request.resource.data) &&
+        areImmutableFieldsUnchanged(['teamId']);
+      allow delete: if isTeamAdmin(resource.data.teamId);
+    }
+
+    // Session Templates: members can read; only team admins can create, update, or delete.
+    match /sessionTemplates/{templateId} {
+      allow read: if isTeamMember(resource.data.teamId);
+      allow create: if isTeamAdmin(request.resource.data.teamId) &&
+        isValidSessionTemplate(request.resource.data);
+      allow update: if isTeamAdmin(resource.data.teamId) &&
+        isValidSessionTemplate(request.resource.data) &&
+        areImmutableFieldsUnchanged(['teamId', 'createdAt']);
+      allow delete: if isTeamAdmin(resource.data.teamId);
+    }
+
+    // Default deny all other paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,10 +1,37 @@
-// Firebase Storage Security Rules
-// Allow authenticated users to read and write any file
-// For development only! Tighten these rules for production.
+rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function teamPath(teamId) {
+      return /databases/(default)/documents/teams/$(teamId);
+    }
+
+    function isTeamMember(teamId) {
+      return isSignedIn()
+        && firestore.exists(teamPath(teamId))
+        && request.auth.uid in firestore.get(teamPath(teamId)).data.members;
+    }
+
+    function isTeamAdmin(teamId) {
+      let team = firestore.get(teamPath(teamId)).data;
+      return isTeamMember(teamId)
+        && (team.createdBy == request.auth.uid
+            || team.roles[request.auth.uid] == 'admin');
+    }
+
+    match /drill-images/{teamId}/{fileName} {
+      allow read: if isTeamMember(teamId);
+      allow create, update: if isTeamMember(teamId)
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isTeamAdmin(teamId);
+    }
+
     match /{allPaths=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
     }
   }
-} 
+}
